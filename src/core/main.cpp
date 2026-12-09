@@ -5,6 +5,8 @@
 #include "core/stdafx.h"
 
 #include "vpversion.h"
+#include <chrono>
+#include <thread>
 
 #include "plugins/VPXPlugin.h"
 #include "core/VPXPluginAPIImpl.h"
@@ -294,6 +296,37 @@ extern const char **g_argv;
 #include <SDL3/SDL_main.h>
 #undef main // SDL_main.h renames main; this file keeps its own
 
+// A launcher in the package may start VPX from this module (VPinballTopMain, at the end of this file) and pass this table.
+struct VpxBaseApi
+{
+   uint32_t size, version;
+   void (*log)(const wchar_t* line);
+   const char* (*av_version_info)();
+   const wchar_t* local_folder;
+   uint8_t* top_base;
+   uint64_t top_size;
+   const wchar_t* top_version;
+   const wchar_t* top_from;
+   void (*mark_good)();
+   void (*set_crash_filter)(long (*filter)(void* exception_pointers));
+};
+static const VpxBaseApi* g_gvBase = nullptr;
+
+// how the last run ended (LocalState\\run_state.txt): running, closed, suspended or crashed
+static void VpxRunState(const char* state)
+{
+   if (!g_gvBase || !g_gvBase->local_folder)
+      return;
+   const std::wstring path = std::wstring(g_gvBase->local_folder) + L"\\run_state.txt";
+   const HANDLE f = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+   if (f == INVALID_HANDLE_VALUE)
+      return;
+   DWORD written = 0;
+   WriteFile(f, state, (DWORD)strlen(state), &written, nullptr);
+   FlushFileBuffers(f);
+   CloseHandle(f);
+}
+
 static bool VpxIsPackagedApp()
 {
    UINT32 len = 0;
@@ -344,6 +377,16 @@ static int SDLCALL VpxXboxMain(int, char**)
    SDL_SetHint("SDL_JOYSTICK_WGI", "1");
    // The activation (and its link) arrives while SDL pumps the window's events
    SDL_InitSubSystem(SDL_INIT_VIDEO);
+   SDL_AddEventWatch(
+      [](void*, SDL_Event* e) -> bool
+      {
+         if (e->type == SDL_EVENT_WILL_ENTER_BACKGROUND)
+            VpxRunState("suspended");
+         else if (e->type == SDL_EVENT_DID_ENTER_FOREGROUND)
+            VpxRunState("running");
+         return true;
+      },
+      nullptr);
    const char* uri = nullptr;
    for (int i = 0; i < 300 && (uri = SDL_GetHint("SDL_WINRT_ACTIVATION_URI")) == nullptr; i++)
    {
@@ -392,6 +435,7 @@ static int SDLCALL VpxXboxMain(int, char**)
    s_sink.m_base = base;
    SetUserMessageSink(&s_sink);
    const int ret = WinMain(NULL, NULL, NULL, 0);
+   VpxRunState("closed");
    VpxXboxLog(base, "exit code " + std::to_string(ret));
    return ret;
 }
@@ -418,5 +462,28 @@ int main(int argc, const char** argv) {
    g_argc = argc;
    g_argv = argv;
    return WinMain(NULL, NULL, NULL, 0);
+}
+#endif
+
+#ifdef _WIN32
+extern "C" __declspec(dllexport) int VPinballTopMain(const VpxBaseApi* api)
+{
+   g_gvBase = api;
+   if (api->version >= 2)
+   {
+      VpxRunState("running");
+      if (api->set_crash_filter)
+         api->set_crash_filter([](void*) -> long
+            {
+               VpxRunState("crashed");
+               return EXCEPTION_CONTINUE_SEARCH;
+            });
+      if (api->mark_good)
+         std::thread([] {
+            std::this_thread::sleep_for(std::chrono::seconds(45));
+            g_gvBase->mark_good();
+         }).detach();
+   }
+   return main(0, nullptr);
 }
 #endif
